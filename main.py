@@ -1,0 +1,430 @@
+# main_simulation.py
+import numpy as np
+import csv
+import os
+from environment import Environment
+from typing import Optional
+from generators import generate_simulation_data  # Import the generation functions
+
+try:
+    from tqdm import tqdm  # type: ignore
+    HAS_TQDM = True
+except Exception:
+    tqdm = None  # type: ignore
+    HAS_TQDM = False
+
+
+DEBUGMODES = {
+    "debug_gd_position" : False,
+    "debug_gd_task" : False,
+    "debug_gd_proposals" : False,
+    "debug_gd_utility" : False,
+    "debug_uav_position" : False,
+    "debug_uav_task" : False,
+    "debug_uav_proposals": False,
+    "debug_uav_selection" : False,
+    "debug_uav_acceptance" : False,
+    "debug_env_proposals" : False,
+    "debug_env_metrics" : False
+}
+
+
+# Hypermodes
+HYPERMODES_S1 = {
+    "gd_movement_mode": "static",       # "static" | "random" | "grouping"
+    "gd_task_types": True,              #
+    "gd_negative_reward": True,         #
+    "uav_resource_allocation_mode": "equal",        # "equal" | "proportional" | "optimal"
+    "uav_offline_mode": True,           #
+    "uav_movement_mode": "static",      # "static" | "random" 
+    "uav_task_changing": False,          #
+}
+
+# Hypermodes
+HYPERMODES_S2 = {
+    "gd_movement_mode": "grouping",       # "static" | "random" | "grouping"
+    "gd_task_types": True,              #
+    "gd_negative_reward": True,         #
+    "uav_resource_allocation_mode": "equal",        # "equal" | "proportional" | "optimal"
+    "uav_offline_mode": True,           #
+    "uav_movement_mode": "static",      # "static" | "random" 
+    "uav_task_changing": False,          #
+}
+
+# Hypermodes
+HYPERMODES_S3 = {
+    "gd_movement_mode": "grouping",       # "static" | "random" | "grouping"
+    "gd_task_types": True,              #
+    "gd_negative_reward": True,         #
+    "uav_resource_allocation_mode": "equal",        # "equal" | "proportional" | "optimal"
+    "uav_offline_mode": True,           #
+    "uav_movement_mode": "random",      # "static" | "random" 
+    "uav_task_changing": True,          #
+}
+
+
+# Hyperparameters
+HYPERPARAMETERS = {
+    "num_gds": 60,                # Number of ground devices 60
+    "num_uavs": 10,                # Number of UAVs 10
+    "area_size": (1000,1000),       # Simulation area (width, height in meters)
+    "uav_height": 120,            # UAV height in meters
+    "gd_height": 0,               # GD height in meters
+    "time_steps": 20000,             # Number of simulation time steps
+    "uav_bandwidth_min": 5e6,          # Bandwidth per UAV (in Hz)
+    "uav_bandwidth_max": 5e6,
+    "uav_cpu_freq": 20e9,           # Max CPU frequency of UAVs (in Hz)
+    #"uav_task_size_mean": 10e6,      # Mean task size of UAVs (in bits)
+    #"uav_task_size_std": 1e6,       # Standard deviation of task size
+    #"uav_task_size_min": 2e6,
+    #"uav_task_size_max": 20e6,
+    "uav_task_size_fixed": 10e6,
+    "uav_compute_cycles_mean": 4000, # Mean compute cycles per bit
+    "uav_compute_cycles_std": 1500,  # Standard deviation of compute cycles
+    "uav_compute_cycles_min": 800,
+    "uav_compute_cycles_max": 8000,
+    "uav_tau":4.0,  # Max time allowed for UAV to finish its own task [seconds]
+    "gd_cpu_freq": 0.5e9,           #CPU frequency of GDs (in Hz)
+    "gd_task_size_mean": 1e6,      # Mean task size of GDs (in bits)
+    "gd_task_size_std": 1e5,       # Standard deviation of task size
+    "gd_task_size_min": 2e5,
+    "gd_task_size_max": 2e6,
+    "gd_compute_cycles_mean": 4000, # Mean compute cycles per bit
+    "gd_compute_cycles_std": 400,  # Standard deviation of compute cycles
+    "gd_compute_cycles_min": 800,
+    "gd_compute_cycles_max": 8000,
+    #"gd_task_types": True,
+    "gd_task_type_one_size": 12e6,
+    "gd_task_type_two_size": 6e6,
+    "gd_task_type_three_size": 3e6,
+    "gd_task_type_compute_cycles_mean": 1000,
+    "gd_task_type_compute_cycles_std": 200,
+    "gd_task_type_compute_cycles_min": 500,
+    "gd_task_type_compute_cycles_max": 2000,
+    "noise_power": 1e-13,          # Noise power (in W)
+    "transmit_power": 0.2,         # Transmit power of GDs (in W)
+    "gd_static_power": 0.05,              # W (p_static)
+    "gd_kappa": 1e-28,                    # Switched capacitance (J/Hz^2)
+    "path_loss_exponent": 2,       # Path loss exponent
+    "online_duration_min": 500,    # Minimum UAV online duration
+    "online_duration_max": 1000,   # Maximum UAV online duration
+    "offline_duration_min": 100,   # Minimum UAV offline duration
+    "offline_duration_max": 200,    # Maximum UAV offline duration
+    "fc": 2.4e9,                    # Carrier frequency (2.4 GHz)
+    "c": 3e8,                       # Speed of light (m/s)
+    "l_los": 1,                     # Loss factor for LoS
+    "l_nlos": 20,                   # Loss factor for NLoS
+    # Environment-specific constants for different urban scenarios:
+    # Rural environment
+    #"constants": {"C": 0.43, "D": 0.18},
+
+    # Suburban environment
+    #"constants": {"C": 3.32, "D": 0.43},
+
+    # Urban environment
+    #"constants": {"C": 4.88, "D": 0.43},  # Your current values
+
+    # Dense urban environment
+    "constants": {"C": 9.61, "D": 0.16},
+
+    # Mobility/grid settings
+    "gd_step_size": 1.0,            # GD per-step move (m)
+    #"gd_movement_mode": "random",   # "static" | "random" | "grouping"
+    "gd_group_num_centers": 5,      # Number of cluster centers (grouping mode)
+    "gd_cluster_spread": 50.0,      # Std dev around cluster centers (m, grouping mode)
+    # Discounted update settings
+    #"use_discounted": True,        # toggles discounted update on/off
+    "discount_beta": 0.10,         # constant step-size (0.05-0.2 are good starters)
+    #"resource_allocation_mode": "equal", # "equal" | "proportional" | "optimal"C
+    "context_distance_steps":8, 
+    "context_frequency_steps":8, 
+    "context_position_steps":6, 
+    "tile_num_tilings":10
+}
+
+
+STRATEGIES = {
+    "epsilon_greedy": {
+        "label": "EG",
+        "selection_mode": "epsilon_greedy",
+        "learning_param": 0.05,
+        "utilities_initial": 0.0
+    },
+    "epsilon_greedy_discounted": {
+        "label": "D-EG",
+        "selection_mode": "epsilon_greedy_discounted",
+        "learning_param": 0.1,
+        "utilities_initial": 0.0
+    },
+    "epsilon_greedy_new_arm": {
+        "label": "D-EG-NA",
+        "selection_mode": "epsilon_greedy_new_arm",
+        "learning_param": 0.1,
+        "utilities_initial": 0.0
+    },
+    "ucb": {
+        "label": "UCB",
+        "selection_mode": "ucb",
+        "learning_param": 0.25,
+        "utilities_initial": 0.2
+    },
+    "ucb_discounted": {
+        "label": "D-UCB",
+        "selection_mode": "ucb_discounted",
+        "learning_param": 0.1,
+        "utilities_initial": 0.0
+    },
+    "ucb_new_arm": {
+        "label": "D-UCB-NA",
+        "selection_mode": "ucb_new_arm",
+        "learning_param": 0.1,
+        "utilities_initial": 0.0
+    },
+    "thompson": {
+        "label": "TS",
+        "selection_mode": "thompson",
+        "learning_param": 0.3,
+        "utilities_initial": 0.2
+    },
+    "thompson_discounted": {
+        "label": "D-TS",
+        "selection_mode": "thompson_discounted",
+        "learning_param": 0.1,
+        "utilities_initial": 0.0
+    },
+    "thompson_new_arm": {
+        "label": "D-TS-NA",
+        "selection_mode": "thompson_new_arm",
+        "learning_param": 0.1,
+        "utilities_initial": 0.0
+    },
+    "context_ucb": {
+        "label": "CON-UCB",
+        "selection_mode": "context_ucb",
+        "learning_param": 0.1,
+        "utilities_initial": 0.0
+    },
+    "context_ucb_tile": {
+        "label": "CON-UCB-TC",
+        "selection_mode": "context_ucb_tile",
+        "learning_param": 0.1,
+        "utilities_initial": 0.0
+    },
+    "random": {
+        "label": "Random",
+        "selection_mode": "random",
+        "learning_param": 0.0,
+        "utilities_initial": 0.0
+    },
+    "closest": {
+        "label": "Closest",
+        "selection_mode": "closest",
+        "learning_param": 0.0,
+        "utilities_initial": 0.0
+    },
+    "local": {
+        "label": "Local",
+        "selection_mode": "local",
+        "learning_param": 0.0,
+        "utilities_initial": 0.0
+    }
+}
+
+    
+
+
+
+def ensure_results_dir():
+    """Create a results directory if it doesn't exist."""
+    results_dir = "simulation_results"
+    if not os.path.exists(results_dir):
+        os.makedirs(results_dir)
+    return results_dir
+
+def run_simulation(modes, params, strategy, learning_param, utility_initial, uav_positions, gd_positions, uav_states, 
+        uav_task_sizes, uav_compute_cycles, gd_task_sizes, gd_compute_cycles, uav_bandwidth,
+        debug_modes):
+    
+    
+    # Initialize environment with debug manager
+    env = Environment(
+        num_gds=params["num_gds"],
+        num_uavs=params["num_uavs"],
+        gd_positions=gd_positions,
+        uav_positions=uav_positions,
+        uav_states=uav_states,
+        uav_bandwidth=uav_bandwidth,
+        uav_cpu_freq=params["uav_cpu_freq"],
+        gd_cpu_freq=params["gd_cpu_freq"],
+        uav_tau=params["uav_tau"],
+        gd_static_power=params["gd_static_power"],
+        gd_kappa=params["gd_kappa"],
+        uav_task_sizes=uav_task_sizes,
+        uav_compute_cycles=uav_compute_cycles,
+        gd_task_sizes=gd_task_sizes,
+        gd_compute_cycles=gd_compute_cycles,
+        noise_power=params["noise_power"],
+        transmit_power=params["transmit_power"],
+        path_loss_exponent=params["path_loss_exponent"],
+        fc=params["fc"],
+        c=params["c"],
+        l_los=params["l_los"],
+        l_nlos=params["l_nlos"],
+        constants=params["constants"],
+        gd_selection_mode=strategy,
+        utilities_initial=utility_initial,
+        learning_param=learning_param,
+        negative_rewards=modes["gd_negative_reward"],
+        discount_beta=params["discount_beta"],
+        resource_allocation_mode=modes["uav_resource_allocation_mode"],
+        context_distance_steps=params["context_distance_steps"], 
+        context_frequency_steps=params["context_frequency_steps"], 
+        context_position_steps=params["context_position_steps"], 
+        tile_num_tilings=params["tile_num_tilings"],
+        debug_modes = debug_modes
+    )
+
+    # Initialize lists to store metrics over time
+    metrics_over_time = {
+        'avg_gd_utility': [],
+        'sum_gd_utility': [],
+        'avg_uav_utility': [],
+        'sum_uav_utility': [],
+        'active_uavs': [],
+        'total_proposals': [],       # Proposal metrics
+        'accepted_proposals': [],
+        'rejected_proposals': [],
+        'acceptance_rate': [],
+        'rejection_rate': [],
+        'proposal_rate': [],
+        # Energy metrics
+        'avg_gd_energy_local': [],
+        'sum_gd_energy_local': [],
+        'avg_gd_energy_execution': [],
+        'sum_gd_energy_execution': [],
+        'avg_gd_energy_offload': [],
+        'sum_gd_energy_offload': [],
+        'avg_gd_energy_static_offload': [],
+        'sum_gd_energy_static_offload': [],
+        'avg_gd_energy_communication_offload': [],
+        'sum_gd_energy_communication_offload': [],
+        # Time metrics
+        'avg_gd_time_local': [],
+        'sum_gd_time_local': [],
+        'avg_gd_time_execution': [],
+        'sum_gd_time_execution': [],
+        'avg_gd_time_offload': [],
+        'sum_gd_time_offload': [],
+        'avg_gd_time_computation_offload': [],
+        'avg_gd_time_communication_offload': []
+    }
+    
+    for t in range(params["time_steps"]):
+        env.next_step()
+        
+        # Collect metrics for this time step
+        metrics = env.get_metrics()
+        for key in metrics_over_time:
+            metrics_over_time[key].append(metrics[key])
+
+    return metrics_over_time
+
+def average_results(all_runs_results):
+    """
+    Average results across multiple simulation runs.
+    
+    Args:
+        all_runs_results (list): List of dictionaries containing results from each run
+        
+    Returns:
+        dict: Averaged results for each strategy
+    """
+    # Initialize dictionary to store summed results
+    averaged_results = {}
+    num_runs = len(all_runs_results)
+    
+    # Initialize the structure based on the first run
+    first_run = all_runs_results[0]
+    for label in first_run:
+        averaged_results[label] = {}
+        for metric in first_run[label]:
+            averaged_results[label][metric] = np.zeros_like(first_run[label][metric])
+    
+    # Sum up all runs
+    for run_results in all_runs_results:
+        for label, values in run_results.items():
+            for metric in values:
+                averaged_results[label][metric] += np.array(values[metric])
+    
+    # Calculate averages
+    for label in averaged_results:
+        for metric in averaged_results[label]:
+            averaged_results[label][metric] = averaged_results[label][metric] / num_runs
+    
+    return averaged_results
+
+def main():
+    num_runs =  2 # Changed from 50 to 1
+    all_runs_results = []
+
+    # Overall progress bar across all strategies and runs
+    total_units = num_runs * len(STRATEGIES)
+    pbar = tqdm(total=total_units, desc="Overall", unit="strategy") if HAS_TQDM else None
+
+    #Choose Scenario
+    HYPERMODES = HYPERMODES_S1
+
+    for run_i in range(num_runs):
+        print(f"simulation run {run_i + 1}/{num_runs}")
+        
+        simulation_data = generate_simulation_data(HYPERMODES, HYPERPARAMETERS)
+        run_results = {}
+        
+        for name, strategy in STRATEGIES.items():
+            print(f"\nRunning strategy: {strategy['label']}")
+            label = strategy["label"]
+            run_results[label] = run_simulation(
+                HYPERMODES,
+                HYPERPARAMETERS,
+                strategy["selection_mode"],
+                strategy["learning_param"],
+                strategy["utilities_initial"],
+                *simulation_data,
+                DEBUGMODES
+            )
+
+            if pbar is not None:
+                pbar.update(1)
+
+        
+        all_runs_results.append(run_results)
+
+    # Average results (though with one run, it's just the same results)
+    averaged_results = average_results(all_runs_results)
+
+    # Create results directory and save detailed results to CSVs
+    results_dir = ensure_results_dir()
+    save_detailed_results_to_csv(averaged_results)
+
+    print("\nSimulation completed.")
+    if pbar is not None:
+        pbar.close()
+
+def save_detailed_results_to_csv(results):
+    """
+    Save all metrics to separate CSV files.
+    """
+    metrics = list(next(iter(results.values())).keys())
+    results_dir = ensure_results_dir()
+    
+    for metric in metrics:
+        filename = os.path.join(results_dir, f"simulation_results_{metric}.csv")
+        with open(filename, mode="w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(["Time Step"] + list(results.keys()))
+            for t in range(len(next(iter(results.values()))[metric])):
+                row = [t] + [results[label][metric][t] for label in results]
+                writer.writerow(row)
+
+if __name__ == "__main__":
+    main()
